@@ -1,5 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { OutboxService } from '../../src/outbox/outbox.service';
+import {
+  OUTBOX_MAX_RETRY_COUNT,
+  OutboxService,
+} from '../../src/outbox/outbox.service';
 import { PrismaService } from '../../src/prisma/prisma.service';
 import { Outbox, OutboxStatus, Prisma } from '@prisma/client';
 import {
@@ -484,33 +487,35 @@ describe('OutboxService', () => {
           processedAt: expect.any(Date),
         },
       });
-      expect(result).toBe(1);
+      expect(result).toEqual({ status: OutboxStatus.RETRY, retryCount: 1 });
     });
 
-    test('여러 번 실패해도 포기하지 않고 RETRY로 남겨야 한다', async () => {
-      // given: DB 상태를 흉내 내는 간단한 인메모리 행
-      const row = { id: 3n, retryCount: 0 };
-      const statuses: OutboxStatus[] = [];
-      mockPrismaService.outbox.update.mockImplementation(
-        ({
-          data,
-        }: {
-          data: { status: OutboxStatus; retryCount: { increment: number } };
-        }) => {
-          statuses.push(data.status);
-          row.retryCount += data.retryCount.increment;
-          return Promise.resolve({} as Outbox);
-        },
-      );
+    test('재시도 상한은 5초 주기 기준 24시간이어야 한다', () => {
+      expect(OUTBOX_MAX_RETRY_COUNT).toBe(17_280);
+    });
 
+    test.each([
+      [5, OutboxStatus.RETRY],
+      [17_279, OutboxStatus.RETRY],
+      [17_280, OutboxStatus.DEAD],
+      [17_281, OutboxStatus.DEAD],
+    ])('%i번째 실패는 %s 상태로 기록해야 한다', async (nth, expected) => {
       // when
-      for (let i = 0; i < 100; i += 1) {
-        await service.markPublishFailed({ ...row });
-      }
+      const result = await service.markPublishFailed({
+        id: 2n,
+        retryCount: nth - 1,
+      });
 
       // then
-      expect(row.retryCount).toBe(100);
-      expect(new Set(statuses)).toEqual(new Set([OutboxStatus.RETRY]));
+      expect(mockPrismaService.outbox.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: expected,
+            retryCount: { increment: 1 },
+          }),
+        }),
+      );
+      expect(result).toEqual({ status: expected, retryCount: nth });
     });
   });
 });

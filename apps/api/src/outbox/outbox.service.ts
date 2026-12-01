@@ -3,6 +3,12 @@ import { PrismaService } from '../prisma/prisma.service';
 import { Outbox, OutboxStatus, Prisma } from '@prisma/client';
 import { OutboxEvent } from '@/common/constants/event-types.constants';
 
+/**
+ * 발행 재시도 상한. 5초 주기로 24시간에 해당한다.
+ * - 발행 대상이 밀려 주기마다 시도하지 못하면 실제 시간은 더 길어진다.
+ */
+export const OUTBOX_MAX_RETRY_COUNT = (24 * 60 * 60) / 5;
+
 /** 발행이 이 횟수만큼 실패하면 에러 로그로 알린다. 재시도는 계속한다. */
 export const OUTBOX_ALERT_RETRY_COUNT = 5;
 
@@ -42,23 +48,24 @@ export class OutboxService {
   }
 
   /**
-   * 발행 실패를 기록하고 누적 실패 횟수를 돌려준다.
-   * - 브로커 장애가 길어져도 이벤트를 잃지 않도록 포기하지 않고 항상 RETRY로 남긴다.
-   * - retryCount는 조회 순서와 실패 알림에 쓴다.
-   * - 단일 인스턴스 전제: 조회 시점의 retryCount로 누적 횟수를 계산한다.
+   * 발행 실패를 기록한다.
+   * - retryCount를 1 증가시키고, 상한에 도달하면 DEAD, 아니면 RETRY로 전환
+   * - 단일 인스턴스 전제: 현재 retryCount로 다음 상태를 계산해 한 번의 UPDATE로 반영
    */
   async markPublishFailed(
     outbox: Pick<Outbox, 'id' | 'retryCount'>,
-  ): Promise<number> {
+  ): Promise<{ status: OutboxStatus; retryCount: number }> {
+    const retryCount = outbox.retryCount + 1;
+    const status =
+      retryCount >= OUTBOX_MAX_RETRY_COUNT
+        ? OutboxStatus.DEAD
+        : OutboxStatus.RETRY;
+
     await this.prisma.outbox.update({
       where: { id: outbox.id },
-      data: {
-        status: OutboxStatus.RETRY,
-        retryCount: { increment: 1 },
-        processedAt: new Date(),
-      },
+      data: { status, retryCount: { increment: 1 }, processedAt: new Date() },
     });
 
-    return outbox.retryCount + 1;
+    return { status, retryCount };
   }
 }

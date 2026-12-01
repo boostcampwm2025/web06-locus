@@ -227,7 +227,10 @@ describe('OutboxPublisher', () => {
       };
       const error = new Error('Publish failed');
       mockClientProxy.emit.mockReturnValue(throwError(() => error));
-      mockOutboxService.markPublishFailed.mockResolvedValue(1);
+      mockOutboxService.markPublishFailed.mockResolvedValue({
+        status: OutboxStatus.RETRY,
+        retryCount: 1,
+      });
 
       // when
       await publisher['processEvent'](mockEvent);
@@ -383,7 +386,10 @@ describe('OutboxPublisher', () => {
       mockDuckClient.emit.mockReturnValue(
         throwError(() => new Error('duck queue down')),
       );
-      mockOutboxService.markPublishFailed.mockResolvedValue(1);
+      mockOutboxService.markPublishFailed.mockResolvedValue({
+        status: OutboxStatus.RETRY,
+        retryCount: 1,
+      });
 
       // when
       await publisher['processEvent'](event);
@@ -398,7 +404,10 @@ describe('OutboxPublisher', () => {
       mockClientProxy.emit.mockReturnValue(
         throwError(() => new Error('sync queue down')),
       );
-      mockOutboxService.markPublishFailed.mockResolvedValue(1);
+      mockOutboxService.markPublishFailed.mockResolvedValue({
+        status: OutboxStatus.RETRY,
+        retryCount: 1,
+      });
 
       // when
       await publisher['processEvent'](buildEvent());
@@ -416,7 +425,10 @@ describe('OutboxPublisher', () => {
       mockDuckClient.emit
         .mockReturnValueOnce(throwError(() => new Error('duck queue down')))
         .mockReturnValueOnce(of(undefined));
-      mockOutboxService.markPublishFailed.mockResolvedValue(1);
+      mockOutboxService.markPublishFailed.mockResolvedValue({
+        status: OutboxStatus.RETRY,
+        retryCount: 1,
+      });
       mockOutboxService.updateStatus.mockResolvedValue(undefined);
 
       // when
@@ -506,7 +518,10 @@ describe('OutboxPublisher', () => {
     test('실패를 기록하도록 OutboxService에 위임해야 한다', async () => {
       // given
       const mockOutbox = buildOutbox({ retryCount: 2 });
-      mockOutboxService.markPublishFailed.mockResolvedValue(3);
+      mockOutboxService.markPublishFailed.mockResolvedValue({
+        status: OutboxStatus.RETRY,
+        retryCount: 3,
+      });
 
       // when
       await publisher['handlePublishFailure'](mockOutbox);
@@ -525,7 +540,10 @@ describe('OutboxPublisher', () => {
         status: OutboxStatus.RETRY,
         retryCount: 4,
       });
-      mockOutboxService.markPublishFailed.mockResolvedValue(5);
+      mockOutboxService.markPublishFailed.mockResolvedValue({
+        status: OutboxStatus.RETRY,
+        retryCount: 5,
+      });
       const loggerErrorSpy = jest.spyOn(publisher['logger'], 'error');
 
       // when
@@ -533,7 +551,7 @@ describe('OutboxPublisher', () => {
 
       // then
       expect(loggerErrorSpy).toHaveBeenCalledWith(
-        '🚨 Event 999 발행이 5번 실패했습니다. 성공할 때까지 계속 재시도합니다.',
+        '🚨 Event 999 발행이 5번 실패했습니다. 최대 17280번까지 재시도합니다.',
       );
     });
 
@@ -545,7 +563,10 @@ describe('OutboxPublisher', () => {
           id: 123n,
           retryCount: retryCount - 1,
         });
-        mockOutboxService.markPublishFailed.mockResolvedValue(retryCount);
+        mockOutboxService.markPublishFailed.mockResolvedValue({
+          status: OutboxStatus.RETRY,
+          retryCount,
+        });
         const loggerWarnSpy = jest.spyOn(publisher['logger'], 'warn');
         const loggerErrorSpy = jest.spyOn(publisher['logger'], 'error');
 
@@ -554,16 +575,38 @@ describe('OutboxPublisher', () => {
 
         // then
         expect(loggerWarnSpy).toHaveBeenCalledWith(
-          `⚠️ Event 123 발행 실패 (누적 ${retryCount}회), 다시 시도합니다.`,
+          `⚠️ Event 123 발행 실패 (재시도 ${retryCount} / 17280)`,
         );
         expect(loggerErrorSpy).not.toHaveBeenCalled();
       },
     );
+
+    test('상한에 도달해 DEAD가 되면 에러 로그를 남겨야 한다', async () => {
+      // given
+      const mockOutbox = buildOutbox({
+        id: 999n,
+        status: OutboxStatus.RETRY,
+        retryCount: 17_279,
+      });
+      mockOutboxService.markPublishFailed.mockResolvedValue({
+        status: OutboxStatus.DEAD,
+        retryCount: 17_280,
+      });
+      const loggerErrorSpy = jest.spyOn(publisher['logger'], 'error');
+
+      // when
+      await publisher['handlePublishFailure'](mockOutbox);
+
+      // then
+      expect(loggerErrorSpy).toHaveBeenCalledWith(
+        '🚨 Event 999 발행이 17280번 실패해 DEAD 처리했습니다. 자동으로 다시 발행하지 않습니다.',
+      );
+    });
   });
 
   describe('브로커 장애가 길어질 때', () => {
-    test('수십 번 실패해도 포기하지 않고, 복구되면 발행해 DONE 처리해야 한다', async () => {
-      // given: 실제 OutboxService와, Outbox 행 하나를 흉내 내는 인메모리 DB
+    // 실제 OutboxService와, Outbox 행 하나를 흉내 내는 인메모리 DB
+    const setUp = (initialRetryCount: number) => {
       const row = {
         id: 1n,
         aggregateType: 'RECORD',
@@ -571,7 +614,7 @@ describe('OutboxPublisher', () => {
         eventType: 'RECORD_UPDATED',
         payload: {},
         status: OutboxStatus.PENDING as OutboxStatus,
-        retryCount: 0,
+        retryCount: initialRetryCount,
       };
       const prisma = {
         outbox: {
@@ -610,6 +653,12 @@ describe('OutboxPublisher', () => {
       mockClientProxy.emit.mockReturnValue(
         throwError(() => new Error('broker down')),
       );
+      return { row, outagePublisher };
+    };
+
+    test('상한 전에는 수십 번 실패해도 RETRY로 남고, 복구되면 발행해 DONE 처리해야 한다', async () => {
+      // given
+      const { row, outagePublisher } = setUp(0);
 
       // when: 장애 중 30번의 발행 주기
       for (let i = 0; i < 30; i += 1) {
@@ -626,6 +675,21 @@ describe('OutboxPublisher', () => {
 
       // then
       expect(row.status).toBe(OutboxStatus.DONE);
+    });
+
+    test('상한에 도달하면 DEAD가 되고, 복구되어도 다시 발행하지 않아야 한다', async () => {
+      // given: 마지막 한 번의 기회가 남은 이벤트
+      const { row, outagePublisher } = setUp(17_279);
+
+      // when
+      await outagePublisher.publishPendingEvents();
+      mockClientProxy.emit.mockClear();
+      mockClientProxy.emit.mockReturnValue(of(undefined));
+      await outagePublisher.publishPendingEvents();
+
+      // then
+      expect(row.status).toBe(OutboxStatus.DEAD);
+      expect(mockClientProxy.emit).not.toHaveBeenCalled();
     });
   });
 });
