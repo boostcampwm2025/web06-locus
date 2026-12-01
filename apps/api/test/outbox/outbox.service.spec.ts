@@ -1,5 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { OutboxService } from '../../src/outbox/outbox.service';
+import {
+  OUTBOX_MAX_RETRY_COUNT,
+  OutboxService,
+} from '../../src/outbox/outbox.service';
 import { PrismaService } from '../../src/prisma/prisma.service';
 import { Outbox, OutboxStatus, Prisma } from '@prisma/client';
 import {
@@ -256,10 +259,9 @@ describe('OutboxService', () => {
       expect(mockPrismaService.outbox.findMany).toHaveBeenCalledWith({
         where: {
           status: { in: [OutboxStatus.PENDING, OutboxStatus.RETRY] },
-          retryCount: { lt: 5 },
         },
         take: 100,
-        orderBy: { createdAt: 'asc' },
+        orderBy: [{ retryCount: 'asc' }, { createdAt: 'asc' }],
       });
       expect(result).toEqual(mockOutboxEvents);
     });
@@ -289,35 +291,18 @@ describe('OutboxService', () => {
       expect(result[0].status).toBe(OutboxStatus.RETRY);
     });
 
-    test('재시도 횟수가 5 미만인 이벤트만 조회해야 한다', async () => {
+    test('실패 횟수로 제외하지 않아야 한다', async () => {
       // given
-      const mockOutboxEvents: Outbox[] = [
-        {
-          id: 3n,
-          aggregateType: 'RECORD',
-          aggregateId: 789n,
-          eventType: 'RECORD_DELETED',
-          payload: {},
-          status: OutboxStatus.RETRY,
-          retryCount: 4,
-          createdAt: new Date('2026-01-03'),
-          processedAt: null,
-        },
-      ];
-      mockPrismaService.outbox.findMany.mockResolvedValue(mockOutboxEvents);
+      mockPrismaService.outbox.findMany.mockResolvedValue([]);
 
       // when
-      const result = await service.getPendingOutboxEvents();
+      await service.getPendingOutboxEvents();
 
-      // then
-      expect(mockPrismaService.outbox.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: expect.objectContaining({
-            retryCount: { lt: 5 },
-          }),
-        }),
-      );
-      expect(result[0].retryCount).toBeLessThan(5);
+      // then: 오래 실패한 이벤트도 계속 발행 대상이다
+      const [{ where }] = mockPrismaService.outbox.findMany.mock.calls[0];
+      expect(where).toEqual({
+        status: { in: [OutboxStatus.PENDING, OutboxStatus.RETRY] },
+      });
     });
 
     test('최대 100개의 이벤트만 조회해야 한다', async () => {
@@ -335,40 +320,18 @@ describe('OutboxService', () => {
       );
     });
 
-    test('생성일 기준 오름차순으로 정렬되어야 한다', async () => {
+    test('적게 실패한 것부터, 횟수가 같으면 오래된 것부터 조회해야 한다', async () => {
       // given
-      const mockOutboxEvents: Outbox[] = [
-        {
-          id: 1n,
-          aggregateType: 'RECORD',
-          aggregateId: 111n,
-          eventType: 'RECORD_CREATED',
-          payload: {},
-          status: OutboxStatus.PENDING,
-          retryCount: 0,
-          createdAt: new Date('2026-01-01'),
-          processedAt: null,
-        },
-        {
-          id: 2n,
-          aggregateType: 'RECORD',
-          aggregateId: 222n,
-          eventType: 'RECORD_CREATED',
-          payload: {},
-          status: OutboxStatus.PENDING,
-          retryCount: 0,
-          createdAt: new Date('2026-01-02'),
-          processedAt: null,
-        },
-      ];
-      mockPrismaService.outbox.findMany.mockResolvedValue(mockOutboxEvents);
+      mockPrismaService.outbox.findMany.mockResolvedValue([]);
 
       // when
       await service.getPendingOutboxEvents();
 
-      // then
+      // then: 계속 실패하는 이벤트가 새 이벤트를 막지 않는다
       expect(mockPrismaService.outbox.findMany).toHaveBeenCalledWith(
-        expect.objectContaining({ orderBy: { createdAt: 'asc' } }),
+        expect.objectContaining({
+          orderBy: [{ retryCount: 'asc' }, { createdAt: 'asc' }],
+        }),
       );
     });
 
@@ -500,6 +463,59 @@ describe('OutboxService', () => {
       expect(processedAt.getTime()).toBeGreaterThanOrEqual(
         beforeUpdate.getTime(),
       );
+    });
+  });
+
+  describe('markPublishFailed', () => {
+    beforeEach(() => {
+      mockPrismaService.outbox.update.mockResolvedValue({} as Outbox);
+    });
+
+    test('retryCount를 1 증가시키고 RETRY 상태로 기록해야 한다', async () => {
+      // when
+      const result = await service.markPublishFailed({
+        id: 1n,
+        retryCount: 0,
+      });
+
+      // then
+      expect(mockPrismaService.outbox.update).toHaveBeenCalledWith({
+        where: { id: 1n },
+        data: {
+          status: OutboxStatus.RETRY,
+          retryCount: { increment: 1 },
+          processedAt: expect.any(Date),
+        },
+      });
+      expect(result).toEqual({ status: OutboxStatus.RETRY, retryCount: 1 });
+    });
+
+    test('재시도 상한은 5초 주기 기준 24시간이어야 한다', () => {
+      expect(OUTBOX_MAX_RETRY_COUNT).toBe(17_280);
+    });
+
+    test.each([
+      [5, OutboxStatus.RETRY],
+      [17_279, OutboxStatus.RETRY],
+      [17_280, OutboxStatus.DEAD],
+      [17_281, OutboxStatus.DEAD],
+    ])('%i번째 실패는 %s 상태로 기록해야 한다', async (nth, expected) => {
+      // when
+      const result = await service.markPublishFailed({
+        id: 2n,
+        retryCount: nth - 1,
+      });
+
+      // then
+      expect(mockPrismaService.outbox.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: expected,
+            retryCount: { increment: 1 },
+          }),
+        }),
+      );
+      expect(result).toEqual({ status: expected, retryCount: nth });
     });
   });
 });
