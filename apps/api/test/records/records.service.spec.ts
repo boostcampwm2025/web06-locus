@@ -1295,6 +1295,25 @@ describe('RecordsService', () => {
 
       expect(tx.record.update).not.toHaveBeenCalled();
     });
+
+    test('삭제한 기록이 들어 있던 그래프 캐시를 지워야 한다', async () => {
+      await service.deleteRecord(1n, 'rec_123');
+
+      expect(mockRedisService.deleteCachedGraph).toHaveBeenCalledWith(
+        1n,
+        'rec_123',
+      );
+    });
+
+    test('그래프 캐시 삭제에 실패해도 기록 삭제는 성공해야 한다', async () => {
+      mockRedisService.deleteCachedGraph.mockRejectedValueOnce(
+        new Error('redis down'),
+      );
+
+      await expect(
+        service.deleteRecord(1n, 'rec_123'),
+      ).resolves.toBeUndefined();
+    });
   });
 
   describe('incrementConnectionsCount', () => {

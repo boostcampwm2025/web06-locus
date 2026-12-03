@@ -377,6 +377,16 @@ export class RecordsService {
       throw new Error('Unexpected non-Error exception thrown');
     }
 
+    // 삭제한 기록이 들어 있던 그래프 캐시를 지운다. 실패해도 삭제는 이미 끝났으므로 로그만 남긴다.
+    try {
+      await this.redisService.deleteCachedGraph(userId, publicId);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to delete cached graph: publicId=${publicId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+
     this.logger.log(`Record deleted: publicId=${publicId}, userId=${userId}`);
   }
 
