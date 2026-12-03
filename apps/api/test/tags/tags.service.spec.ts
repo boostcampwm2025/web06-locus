@@ -1,6 +1,8 @@
 // tags.service.spec.ts
 import { TagsService } from '@/tags/tags.services';
 import { PrismaService } from '@/prisma/prisma.service';
+import { RecordSnapshotPublisher } from '@/records/services/records-snapshot-publisher.service';
+import { OUTBOX_EVENT_TYPE } from '@/common/constants/event-types.constants';
 import {
   InvalidTagNameException,
   SystemTagNotDeletableException,
@@ -16,7 +18,20 @@ interface PrismaMock {
     delete: jest.Mock;
     findMany: jest.Mock;
   };
+  $transaction: jest.Mock;
 }
+
+// deleteOne의 트랜잭션 안에서 쓰는 클라이언트
+const txMock = {
+  $queryRaw: jest.fn(),
+  recordTag: { findMany: jest.fn() },
+  tag: { delete: jest.fn() },
+};
+
+const publisherMock = {
+  lockRecords: jest.fn(),
+  publish: jest.fn(),
+};
 
 describe('TagsService - createOne', () => {
   let service: TagsService;
@@ -30,10 +45,21 @@ describe('TagsService - createOne', () => {
         delete: jest.fn(),
         findMany: jest.fn(),
       },
+      $transaction: jest.fn(
+        (callback: (tx: typeof txMock) => Promise<unknown>) => callback(txMock),
+      ),
     };
 
-    service = new TagsService(prismaMock as unknown as PrismaService);
+    service = new TagsService(
+      prismaMock as unknown as PrismaService,
+      publisherMock as unknown as RecordSnapshotPublisher,
+    );
     jest.clearAllMocks();
+    txMock.$queryRaw.mockResolvedValue([]);
+    txMock.recordTag.findMany.mockResolvedValue([]);
+    publisherMock.lockRecords.mockImplementation(
+      (_tx: unknown, ids: bigint[]) => Promise.resolve(ids),
+    );
   });
 
   test('태그 이름이 빈 문자열이면 InvalidTagNameException을 던지고 DB 조회/생성은 수행하지 않는다', async () => {
@@ -111,7 +137,7 @@ describe('TagsService - createOne', () => {
         TagNotFoundException,
       );
 
-      expect(prismaMock.tag.delete).not.toHaveBeenCalled();
+      expect(txMock.tag.delete).not.toHaveBeenCalled();
     });
 
     test('태그는 존재하지만 userId가 다르면 TagForbiddenException을 던지고 delete를 호출하지 않는다', async () => {
@@ -127,7 +153,7 @@ describe('TagsService - createOne', () => {
         TagForbiddenException,
       );
 
-      expect(prismaMock.tag.delete).not.toHaveBeenCalled();
+      expect(txMock.tag.delete).not.toHaveBeenCalled();
     });
 
     test('태그가 시스템 태그이면 SystemTagNotDeletableException을 던지고 delete를 호출하지 않는다', async () => {
@@ -143,7 +169,7 @@ describe('TagsService - createOne', () => {
         SystemTagNotDeletableException,
       );
 
-      expect(prismaMock.tag.delete).not.toHaveBeenCalled();
+      expect(txMock.tag.delete).not.toHaveBeenCalled();
     });
 
     test('태그가 존재하고 소유자이며 시스템 태그가 아니면 delete를 호출하고 publicId를 반환한다', async () => {
@@ -155,16 +181,93 @@ describe('TagsService - createOne', () => {
         name: '여행',
       });
 
-      prismaMock.tag.delete.mockResolvedValueOnce({ publicId: 'tag_pub' });
+      txMock.tag.delete.mockResolvedValueOnce({ publicId: 'tag_pub' });
 
       const result = await service.deleteOne(1n, 'tag_pub');
 
-      expect(prismaMock.tag.delete).toHaveBeenCalledWith({
+      expect(txMock.tag.delete).toHaveBeenCalledWith({
         where: { id: 10n },
         select: { publicId: true },
       });
 
       expect(result).toEqual({ publicId: 'tag_pub' });
+    });
+
+    describe('검색 동기화', () => {
+      const ownTag = {
+        id: 10n,
+        publicId: 'tag_pub',
+        userId: 1n,
+        isSystem: false,
+        name: '여행',
+      };
+
+      test('태그가 붙은 기록마다 같은 트랜잭션에서 스냅샷 이벤트를 발행해야 한다', async () => {
+        prismaMock.tag.findFirst.mockResolvedValueOnce(ownTag);
+        txMock.recordTag.findMany.mockResolvedValueOnce([
+          { recordId: 3n },
+          { recordId: 1n },
+        ]);
+        publisherMock.lockRecords.mockResolvedValueOnce([1n, 3n]);
+        txMock.tag.delete.mockResolvedValueOnce({ publicId: 'tag_pub' });
+
+        await service.deleteOne(1n, 'tag_pub');
+
+        expect(txMock.recordTag.findMany).toHaveBeenCalledWith({
+          where: { tagId: 10n },
+          select: { recordId: true },
+        });
+        expect(publisherMock.lockRecords).toHaveBeenCalledWith(txMock, [
+          3n,
+          1n,
+        ]);
+        expect(publisherMock.publish.mock.calls).toEqual([
+          [txMock, OUTBOX_EVENT_TYPE.RECORD_UPDATED, 1n],
+          [txMock, OUTBOX_EVENT_TYPE.RECORD_UPDATED, 3n],
+        ]);
+      });
+
+      test('태그 행 잠금 → 기록 조회 → 기록 잠금 → 태그 삭제 → 발행 순서여야 한다', async () => {
+        prismaMock.tag.findFirst.mockResolvedValueOnce(ownTag);
+        txMock.recordTag.findMany.mockResolvedValueOnce([{ recordId: 1n }]);
+        txMock.tag.delete.mockResolvedValueOnce({ publicId: 'tag_pub' });
+
+        await service.deleteOne(1n, 'tag_pub');
+
+        const order = [
+          txMock.$queryRaw.mock.invocationCallOrder[0],
+          txMock.recordTag.findMany.mock.invocationCallOrder[0],
+          publisherMock.lockRecords.mock.invocationCallOrder[0],
+          txMock.tag.delete.mock.invocationCallOrder[0],
+          publisherMock.publish.mock.invocationCallOrder[0],
+        ];
+        expect(order).toEqual([...order].sort((a, b) => a - b));
+      });
+
+      test('그 사이 삭제된 기록은 발행하지 않아야 한다', async () => {
+        prismaMock.tag.findFirst.mockResolvedValueOnce(ownTag);
+        txMock.recordTag.findMany.mockResolvedValueOnce([
+          { recordId: 1n },
+          { recordId: 2n },
+        ]);
+        publisherMock.lockRecords.mockResolvedValueOnce([2n]);
+        txMock.tag.delete.mockResolvedValueOnce({ publicId: 'tag_pub' });
+
+        await service.deleteOne(1n, 'tag_pub');
+
+        expect(publisherMock.publish.mock.calls).toEqual([
+          [txMock, OUTBOX_EVENT_TYPE.RECORD_UPDATED, 2n],
+        ]);
+      });
+
+      test('붙은 기록이 없으면 이벤트를 발행하지 않아야 한다', async () => {
+        prismaMock.tag.findFirst.mockResolvedValueOnce(ownTag);
+        txMock.tag.delete.mockResolvedValueOnce({ publicId: 'tag_pub' });
+
+        await service.deleteOne(1n, 'tag_pub');
+
+        expect(publisherMock.publish).not.toHaveBeenCalled();
+      });
     });
   });
 
