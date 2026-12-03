@@ -46,7 +46,7 @@ import {
 import { RecordSearchService } from './services/records-search.service';
 import { RecordTagsService } from './services/records-tags.service';
 import { RecordImageService } from './services/records-image.service';
-import { RecordSnapshotService } from './services/records-snapshot.service';
+import { RecordSnapshotPublisher } from './services/records-snapshot-publisher.service';
 import { RecordQueryService } from './services/records-query.service';
 import { RecordGraphService } from './services/records-graph.service';
 import { RecordLocationService } from './services/records-location.service';
@@ -65,7 +65,7 @@ export class RecordsService {
     private readonly recordSearchService: RecordSearchService,
     private readonly recordTagsService: RecordTagsService,
     private readonly recordImageService: RecordImageService,
-    private readonly recordSnapshotService: RecordSnapshotService,
+    private readonly recordSnapshotPublisher: RecordSnapshotPublisher,
     private readonly recordQueryService: RecordQueryService,
     private readonly recordGraphService: RecordGraphService,
     private readonly recordLocationService: RecordLocationService,
@@ -297,17 +297,7 @@ export class RecordsService {
     eventType: OutboxEventType,
     recordId: bigint,
   ): Promise<void> {
-    const payload = await this.recordSnapshotService.buildSnapshot(
-      tx,
-      recordId,
-    );
-
-    await this.outboxService.publish(tx, {
-      aggregateType: AGGREGATE_TYPE.RECORD,
-      aggregateId: recordId.toString(),
-      eventType,
-      payload,
-    });
+    await this.recordSnapshotPublisher.publish(tx, eventType, recordId);
   }
 
   async deleteRecord(userId: bigint, publicId: string): Promise<void> {

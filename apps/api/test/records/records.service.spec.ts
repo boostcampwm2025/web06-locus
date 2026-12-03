@@ -8,6 +8,7 @@ import { RecordSearchService } from '@/records/services/records-search.service';
 import { RecordTagsService } from '@/records/services/records-tags.service';
 import { RecordImageService } from '@/records/services/records-image.service';
 import { RecordSnapshotService } from '@/records/services/records-snapshot.service';
+import { RecordSnapshotPublisher } from '@/records/services/records-snapshot-publisher.service';
 import { RecordSyncPayload } from '@/records/type/record-sync.types';
 import {
   AGGREGATE_TYPE,
@@ -124,6 +125,7 @@ describe('RecordsService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         RecordsService,
+        RecordSnapshotPublisher,
         { provide: PrismaService, useValue: mockPrismaService },
         { provide: OutboxService, useValue: mockOutboxService },
         {
