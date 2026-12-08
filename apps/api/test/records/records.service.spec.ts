@@ -8,6 +8,7 @@ import { RecordSearchService } from '@/records/services/records-search.service';
 import { RecordTagsService } from '@/records/services/records-tags.service';
 import { RecordImageService } from '@/records/services/records-image.service';
 import { RecordSnapshotService } from '@/records/services/records-snapshot.service';
+import { RecordSnapshotPublisher } from '@/records/services/records-snapshot-publisher.service';
 import { RecordSyncPayload } from '@/records/type/record-sync.types';
 import {
   AGGREGATE_TYPE,
@@ -124,6 +125,7 @@ describe('RecordsService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         RecordsService,
+        RecordSnapshotPublisher,
         { provide: PrismaService, useValue: mockPrismaService },
         { provide: OutboxService, useValue: mockOutboxService },
         {
@@ -1121,6 +1123,8 @@ describe('RecordsService', () => {
       mockPrismaService.record.findUnique.mockResolvedValue(mockRecord);
       mockPrismaService.$transaction.mockImplementation((callback) => {
         const mockTx = {
+          $queryRaw: jest.fn().mockResolvedValue([{ id: 100n }]),
+          connection: { findMany: jest.fn().mockResolvedValue([]) },
           record: {
             delete: jest.fn().mockResolvedValue({}),
           },
@@ -1202,6 +1206,113 @@ describe('RecordsService', () => {
       await expect(service.deleteRecord(userId, publicId)).rejects.toThrow(
         RecordDeletionFailedException,
       );
+    });
+  });
+
+  describe('deleteRecord - 연결된 기록', () => {
+    const record = { id: 100n, userId: 1n, publicId: 'rec_123', images: [] };
+    let tx: {
+      $queryRaw: jest.Mock;
+      connection: { findMany: jest.Mock };
+      record: { delete: jest.Mock; update: jest.Mock };
+    };
+
+    beforeEach(() => {
+      tx = {
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValueOnce([{ id: 100n }])
+          .mockResolvedValueOnce([{ id: 200n }, { id: 300n }]),
+        connection: {
+          findMany: jest
+            .fn()
+            .mockResolvedValue([{ toRecordId: 300n }, { toRecordId: 200n }]),
+        },
+        record: {
+          delete: jest.fn().mockResolvedValue({}),
+          update: jest.fn(({ where }: { where: { id: bigint } }) =>
+            Promise.resolve({ id: where.id, connectionsCount: 0 }),
+          ),
+        },
+      };
+      mockPrismaService.record.findUnique.mockResolvedValue(record);
+      mockPrismaService.$transaction.mockImplementation(
+        (callback: (t: typeof tx) => Promise<unknown>) => callback(tx),
+      );
+      mockRecordImageService.deleteImagesFromStorage.mockResolvedValue(
+        undefined,
+      );
+    });
+
+    test('삭제한 기록과 연결된 상대 기록의 연결 수를 줄이고 스냅샷 이벤트를 발행해야 한다', async () => {
+      await service.deleteRecord(1n, 'rec_123');
+
+      expect(tx.connection.findMany).toHaveBeenCalledWith({
+        where: { fromRecordId: 100n },
+        select: { toRecordId: true },
+      });
+      expect(tx.record.update.mock.calls.map(([arg]) => arg)).toEqual([
+        {
+          where: { id: 200n },
+          data: { connectionsCount: { increment: -1 } },
+          select: { id: true, connectionsCount: true },
+        },
+        {
+          where: { id: 300n },
+          data: { connectionsCount: { increment: -1 } },
+          select: { id: true, connectionsCount: true },
+        },
+      ]);
+      const published = mockOutboxService.publish.mock.calls.map(
+        ([, event]: [unknown, { aggregateId: string; eventType: string }]) => [
+          event.aggregateId,
+          event.eventType,
+        ],
+      );
+      expect(published).toEqual([
+        ['200', OUTBOX_EVENT_TYPE.RECORD_CONNECTIONS_COUNT_UPDATED],
+        ['300', OUTBOX_EVENT_TYPE.RECORD_CONNECTIONS_COUNT_UPDATED],
+        ['100', OUTBOX_EVENT_TYPE.RECORD_DELETED],
+      ]);
+    });
+
+    test('기록 행을 먼저 잠근 뒤 연결을 읽어야 한다', async () => {
+      await service.deleteRecord(1n, 'rec_123');
+
+      expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.connection.findMany.mock.invocationCallOrder[0],
+      );
+      expect(tx.record.delete.mock.invocationCallOrder[0]).toBeLessThan(
+        tx.record.update.mock.invocationCallOrder[0],
+      );
+    });
+
+    test('연결이 없으면 다른 기록을 갱신하지 않아야 한다', async () => {
+      tx.connection.findMany.mockResolvedValue([]);
+      tx.$queryRaw.mockReset().mockResolvedValue([{ id: 100n }]);
+
+      await service.deleteRecord(1n, 'rec_123');
+
+      expect(tx.record.update).not.toHaveBeenCalled();
+    });
+
+    test('삭제한 기록이 들어 있던 그래프 캐시를 지워야 한다', async () => {
+      await service.deleteRecord(1n, 'rec_123');
+
+      expect(mockRedisService.deleteCachedGraph).toHaveBeenCalledWith(
+        1n,
+        'rec_123',
+      );
+    });
+
+    test('그래프 캐시 삭제에 실패해도 기록 삭제는 성공해야 한다', async () => {
+      mockRedisService.deleteCachedGraph.mockRejectedValueOnce(
+        new Error('redis down'),
+      );
+
+      await expect(
+        service.deleteRecord(1n, 'rec_123'),
+      ).resolves.toBeUndefined();
     });
   });
 
@@ -1460,6 +1571,8 @@ describe('RecordsService', () => {
       });
       mockPrismaService.$transaction.mockImplementation((callback) => {
         capturedTx = {
+          $queryRaw: jest.fn().mockResolvedValue([{ id: 100n }]),
+          connection: { findMany: jest.fn().mockResolvedValue([]) },
           record: { delete: jest.fn().mockResolvedValue({}) },
         };
         return callback(capturedTx);

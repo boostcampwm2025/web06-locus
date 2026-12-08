@@ -5,6 +5,9 @@ import { ObjectStorageService } from '@/records/services/object-storage.service'
 import { PrismaService } from '@/prisma/prisma.service';
 import { RedisService } from '@/redis/redis.service';
 import { IMAGE_UPLOAD_CONFIG } from '@/records/config/image-upload.config';
+import { RecordSnapshotPublisher } from '@/records/services/records-snapshot-publisher.service';
+import { OUTBOX_EVENT_TYPE } from '@/common/constants/event-types.constants';
+import { ImageStatus } from '@prisma/client';
 import {
   ProcessedImage,
   UploadedImage,
@@ -30,6 +33,16 @@ describe('RecordImageService', () => {
       findUnique: jest.fn(),
       update: jest.fn(),
     },
+    $transaction: jest.fn(),
+  };
+
+  const mockTx = {
+    image: { update: jest.fn() },
+  };
+
+  const mockSnapshotPublisher = {
+    lockRecords: jest.fn(),
+    publish: jest.fn(),
   };
 
   const mockRedisService = {
@@ -69,6 +82,10 @@ describe('RecordImageService', () => {
         {
           provide: IMAGE_UPLOAD_CONFIG,
           useValue: mockImageUploadConfig,
+        },
+        {
+          provide: RecordSnapshotPublisher,
+          useValue: mockSnapshotPublisher,
         },
       ],
     }).compile();
@@ -610,6 +627,95 @@ describe('RecordImageService', () => {
       // then
       expect(mockObjectStorageService.deleteImages).not.toHaveBeenCalled();
       expect(mockObjectStorageService.extractKeyFromUrl).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('이미지 리사이즈 완료 시 검색 동기화', () => {
+    const urls = {
+      original: 'https://cdn.example.com/o.jpg',
+      thumbnail: 'https://cdn.example.com/t.jpg',
+      medium: 'https://cdn.example.com/m.jpg',
+    };
+    const metadata = {
+      original: { width: 100, height: 100, size: 1000 },
+      thumbnail: { width: 10, height: 10, size: 100 },
+      medium: { width: 50, height: 50, size: 500 },
+    };
+
+    beforeEach(() => {
+      mockPrismaService.$transaction.mockImplementation(
+        (callback: (tx: typeof mockTx) => Promise<unknown>) => callback(mockTx),
+      );
+      mockSnapshotPublisher.lockRecords.mockImplementation(
+        (_tx: unknown, ids: bigint[]) => Promise.resolve(ids),
+      );
+    });
+
+    test('웹훅이 오면 기록을 잠그고 이미지를 갱신한 뒤 스냅샷 이벤트를 발행해야 한다', async () => {
+      mockPrismaService.image.findUnique.mockResolvedValue({ recordId: 100n });
+
+      await service.handleResizeComplete('img_1', urls, metadata);
+
+      expect(mockSnapshotPublisher.lockRecords).toHaveBeenCalledWith(mockTx, [
+        100n,
+      ]);
+      expect(mockTx.image.update).toHaveBeenCalledWith({
+        where: { publicId: 'img_1' },
+        data: expect.objectContaining({
+          thumbnailUrl: urls.thumbnail,
+          status: ImageStatus.COMPLETED,
+        }),
+      });
+      expect(mockSnapshotPublisher.publish).toHaveBeenCalledWith(
+        mockTx,
+        OUTBOX_EVENT_TYPE.RECORD_UPDATED,
+        100n,
+      );
+      const order = [
+        mockSnapshotPublisher.lockRecords.mock.invocationCallOrder[0],
+        mockTx.image.update.mock.invocationCallOrder[0],
+        mockSnapshotPublisher.publish.mock.invocationCallOrder[0],
+      ];
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(mockPrismaService.image.update).not.toHaveBeenCalled();
+    });
+
+    test('그 사이 기록이 삭제됐으면 갱신과 발행을 하지 않아야 한다', async () => {
+      mockPrismaService.image.findUnique.mockResolvedValue({ recordId: 100n });
+      mockSnapshotPublisher.lockRecords.mockResolvedValue([]);
+
+      await service.handleResizeComplete('img_1', urls, metadata);
+
+      expect(mockTx.image.update).not.toHaveBeenCalled();
+      expect(mockSnapshotPublisher.publish).not.toHaveBeenCalled();
+    });
+
+    test('이미지 행이 아직 없으면 캐시에만 저장하고 발행하지 않아야 한다', async () => {
+      mockPrismaService.image.findUnique.mockResolvedValue(null);
+
+      await service.handleResizeComplete('img_1', urls, metadata);
+
+      expect(mockRedisService.set).toHaveBeenCalled();
+      expect(mockPrismaService.$transaction).not.toHaveBeenCalled();
+      expect(mockSnapshotPublisher.publish).not.toHaveBeenCalled();
+    });
+
+    test('캐시된 웹훅을 적용할 때도 스냅샷 이벤트를 발행해야 한다', async () => {
+      mockRedisService.get.mockResolvedValue(
+        JSON.stringify({ urls, metadata }),
+      );
+      mockPrismaService.image.findUnique.mockResolvedValue({ recordId: 100n });
+
+      const applied = await service.checkPendingWebhook('img_1');
+
+      expect(applied).toBe(true);
+      expect(mockTx.image.update).toHaveBeenCalled();
+      expect(mockSnapshotPublisher.publish).toHaveBeenCalledWith(
+        mockTx,
+        OUTBOX_EVENT_TYPE.RECORD_UPDATED,
+        100n,
+      );
+      expect(mockRedisService.del).toHaveBeenCalled();
     });
   });
 });

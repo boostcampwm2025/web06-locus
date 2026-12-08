@@ -12,6 +12,19 @@ import {
   IMAGE_UPLOAD_CONFIG,
   ImageUploadConfig,
 } from '../config/image-upload.config';
+import { RecordSnapshotPublisher } from './records-snapshot-publisher.service';
+import { OUTBOX_EVENT_TYPE } from '@/common/constants/event-types.constants';
+
+interface ResizeUrls {
+  original: string;
+  thumbnail: string;
+  medium: string;
+}
+interface ResizeMetadata {
+  original: { width: number; height: number; size: number };
+  thumbnail: { width: number; height: number; size: number };
+  medium: { width: number; height: number; size: number };
+}
 
 @Injectable()
 export class RecordImageService {
@@ -23,6 +36,7 @@ export class RecordImageService {
     private readonly redis: RedisService,
     @Inject(IMAGE_UPLOAD_CONFIG)
     private readonly imageUploadConfig: ImageUploadConfig,
+    private readonly recordSnapshotPublisher: RecordSnapshotPublisher,
   ) {}
 
   async processAndUploadImages(
@@ -149,17 +163,14 @@ export class RecordImageService {
    */
   async handleResizeComplete(
     imageId: string,
-    urls: { original: string; thumbnail: string; medium: string },
-    metadata: {
-      original: { width: number; height: number; size: number };
-      thumbnail: { width: number; height: number; size: number };
-      medium: { width: number; height: number; size: number };
-    },
+    urls: ResizeUrls,
+    metadata: ResizeMetadata,
   ): Promise<void> {
     try {
       // Image 레코드 찾기 (publicId = imageId)
       const image = await this.prisma.image.findUnique({
         where: { publicId: imageId },
+        select: { recordId: true },
       });
 
       if (!image) {
@@ -184,24 +195,7 @@ export class RecordImageService {
       }
 
       // Image 업데이트 (URLs, metadata, status)
-      await this.prisma.image.update({
-        where: { publicId: imageId },
-        data: {
-          originalUrl: urls.original,
-          originalWidth: metadata.original.width,
-          originalHeight: metadata.original.height,
-          originalSize: metadata.original.size,
-          thumbnailUrl: urls.thumbnail,
-          thumbnailWidth: metadata.thumbnail.width,
-          thumbnailHeight: metadata.thumbnail.height,
-          thumbnailSize: metadata.thumbnail.size,
-          mediumUrl: urls.medium,
-          mediumWidth: metadata.medium.width,
-          mediumHeight: metadata.medium.height,
-          mediumSize: metadata.medium.size,
-          status: ImageStatus.COMPLETED,
-        },
-      });
+      await this.completeImage(imageId, image.recordId, urls, metadata);
 
       this.logger.log(`Image resize completed: imageId=${imageId}`);
     } catch (error) {
@@ -235,16 +229,57 @@ export class RecordImageService {
       }
 
       const { urls, metadata } = JSON.parse(cached) as {
-        urls: { original: string; thumbnail: string; medium: string };
-        metadata: {
-          original: { width: number; height: number; size: number };
-          thumbnail: { width: number; height: number; size: number };
-          medium: { width: number; height: number; size: number };
-        };
+        urls: ResizeUrls;
+        metadata: ResizeMetadata;
       };
 
       // 즉시 COMPLETED 상태로 업데이트
-      await this.prisma.image.update({
+      const image = await this.prisma.image.findUnique({
+        where: { publicId: imageId },
+        select: { recordId: true },
+      });
+      if (image) {
+        await this.completeImage(imageId, image.recordId, urls, metadata);
+      }
+
+      // 캐시 삭제
+      await this.redis.del(cacheKey);
+
+      this.logger.log(`Applied pending webhook: imageId=${imageId}`);
+      return true;
+    } catch (error) {
+      // Redis 에러나 JSON 파싱 에러는 로그만 기록
+      this.logger.error(
+        `Failed to check/apply pending webhook: imageId=${imageId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      return false;
+    }
+  }
+
+  /**
+   * 리사이즈 결과를 반영하고, 썸네일이 바뀐 기록의 검색 문서를 함께 발행한다.
+   * - 기록 행을 먼저 잠가 같은 기록의 다른 변경과 outbox 순서를 맞춘다.
+   * - 그 사이 기록이 삭제됐으면 이미지도 함께 삭제됐으므로 아무것도 하지 않는다.
+   */
+  private async completeImage(
+    imageId: string,
+    recordId: bigint,
+    urls: ResizeUrls,
+    metadata: ResizeMetadata,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      const [locked] = await this.recordSnapshotPublisher.lockRecords(tx, [
+        recordId,
+      ]);
+      if (locked === undefined) {
+        this.logger.warn(
+          `Record already deleted for resized image: imageId=${imageId}`,
+        );
+        return;
+      }
+
+      await tx.image.update({
         where: { publicId: imageId },
         data: {
           originalUrl: urls.original,
@@ -263,19 +298,12 @@ export class RecordImageService {
         },
       });
 
-      // 캐시 삭제
-      await this.redis.del(cacheKey);
-
-      this.logger.log(`Applied pending webhook: imageId=${imageId}`);
-      return true;
-    } catch (error) {
-      // Redis 에러나 JSON 파싱 에러는 로그만 기록
-      this.logger.error(
-        `Failed to check/apply pending webhook: imageId=${imageId}`,
-        error instanceof Error ? error.stack : String(error),
+      await this.recordSnapshotPublisher.publish(
+        tx,
+        OUTBOX_EVENT_TYPE.RECORD_UPDATED,
+        recordId,
       );
-      return false;
-    }
+    });
   }
 
   private groupImagesByRecordId(

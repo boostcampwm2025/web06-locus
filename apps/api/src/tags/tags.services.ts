@@ -10,10 +10,16 @@ import {
 } from './exception/tags.exception';
 import { TagDto } from './dto/tags.response.dto';
 import { TagRowType } from './types/tag.type';
+import { RecordSnapshotPublisher } from '@/records/services/records-snapshot-publisher.service';
+import { OUTBOX_EVENT_TYPE } from '@/common/constants/event-types.constants';
 
 @Injectable()
 export class TagsService {
-  constructor(private readonly prismaService: PrismaService) {}
+  constructor(
+    private readonly prismaService: PrismaService,
+    private readonly recordSnapshotPublisher: RecordSnapshotPublisher,
+  ) {}
+
   async createOne(
     userId: bigint,
     requestDto: CreateTagRequestDto,
@@ -99,13 +105,38 @@ export class TagsService {
       throw new SystemTagNotDeletableException(publicId);
     }
 
-    return await this.prismaService.tag.delete({
-      where: {
-        id: tag.id,
-      },
-      select: {
-        publicId: true,
-      },
+    // 태그가 지워지면 붙어 있던 기록의 검색 문서(tags)도 바뀌므로 함께 발행한다.
+    return await this.prismaService.$transaction(async (tx) => {
+      // 태그 행을 먼저 잠가, 이 태그를 붙이는 중인 요청이 끝난 뒤에 붙은 기록을 읽는다.
+      await tx.$queryRaw`SELECT id FROM locus.tags WHERE id = ${tag.id} FOR UPDATE`;
+
+      const recordTags = await tx.recordTag.findMany({
+        where: { tagId: tag.id },
+        select: { recordId: true },
+      });
+      const recordIds = await this.recordSnapshotPublisher.lockRecords(
+        tx,
+        recordTags.map(({ recordId }) => recordId),
+      );
+
+      const deleted = await tx.tag.delete({
+        where: {
+          id: tag.id,
+        },
+        select: {
+          publicId: true,
+        },
+      });
+
+      for (const recordId of recordIds) {
+        await this.recordSnapshotPublisher.publish(
+          tx,
+          OUTBOX_EVENT_TYPE.RECORD_UPDATED,
+          recordId,
+        );
+      }
+
+      return deleted;
     });
   }
 
